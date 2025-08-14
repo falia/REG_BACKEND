@@ -6,3 +6,5 @@ more-itertools
 
 langchain_milvus
 pymilvus
+langchain_huggingface
+

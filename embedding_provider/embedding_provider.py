@@ -1,65 +1,117 @@
-from typing import List, Optional, Dict
+from __future__ import annotations
+
+from typing import List, Optional, Dict, Any
 from abc import ABC, abstractmethod
 import json
-from more_itertools import chunked
+import math
 
-from langchain_core.embeddings import Embeddings
+from more_itertools import chunked
 from langchain_community.embeddings import SagemakerEndpointEmbeddings
 from langchain_community.embeddings.sagemaker_endpoint import EmbeddingsContentHandler
+from langchain_huggingface import HuggingFaceEmbeddings
+
+# --- embedding dimension for BAAI/bge-large-en-v1.5 ---
+BGE_DIM = 1024
 
 
+# =========================
+# Abstract provider
+# =========================
 class EmbeddingProvider(ABC):
     @abstractmethod
     def get_embedding(self, text: str) -> List[float]:
-        pass
+        ...
 
     @abstractmethod
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
-        pass
+        ...
 
     @abstractmethod
     def embed_query(self, text: str) -> List[float]:
-        pass
+        ...
 
 
+# =========================
+# TEI content handler (SageMaker)
+# =========================
 class TEIContentHandler(EmbeddingsContentHandler):
     content_type = "application/json"
     accepts = "application/json"
 
     def transform_input(self, inputs: List[str], model_kwargs: Dict) -> bytes:
-        payload = {"inputs": inputs}
+        # TEI payload (supports "inputs": [...]) and optional kwargs passthrough
+        payload: Dict[str, Any] = {"inputs": inputs}
+        if model_kwargs:
+            payload.update(model_kwargs)
         return json.dumps(payload).encode("utf-8")
 
-    def transform_output(self, output: bytes) -> List[List[float]]:
-        response_json = json.loads(output.read().decode("utf-8"))
-        if isinstance(response_json, list):
-            return response_json
-        else:
-            raise ValueError(f"Unexpected TEI response format: {type(response_json)}")
+    @staticmethod
+    def _l2norm(v: List[float]) -> List[float]:
+        s = math.sqrt(sum(float(x) * float(x) for x in v)) or 1.0
+        return [float(x) / s for x in v]
+
+    @staticmethod
+    def _to_vectors(obj: Any) -> List[List[float]]:
+        # Accept several common TEI shapes:
+        # [[...]], {"embeddings":[...]}, [{"embedding":[...]}], {"data":[{"embedding":[...]}]}, {"embedding":[...]}
+        if isinstance(obj, dict):
+            if "embeddings" in obj:
+                return obj["embeddings"]
+            if "data" in obj:
+                return [row.get("embedding") for row in obj["data"]]
+            if "embedding" in obj:
+                return [obj["embedding"]]
+        if isinstance(obj, list):
+            if not obj:
+                return []
+            if isinstance(obj[0], dict) and "embedding" in obj[0]:
+                return [row["embedding"] for row in obj]
+            if isinstance(obj[0], (list, tuple)):
+                return obj
+        raise ValueError(f"Unexpected TEI response: {type(obj)}")
+
+    def transform_output(self, output) -> List[List[float]]:
+        data = json.loads(output.read().decode("utf-8"))
+        vecs = self._to_vectors(data)
+        # client-side unit normalization for inner-product search
+        return [self._l2norm(v) for v in vecs]
 
 
+# =========================
+# SageMaker (remote) provider
+# =========================
 class SageMakerEmbeddingProvider(EmbeddingProvider):
-    def __init__(self, endpoint_name: str = 'embedding-endpoint', region_name: str = 'eu-west-1', use_tei: bool = True,
-                 max_batch_size: int = 8):
+    def __init__(
+        self,
+        endpoint_name: str = "embedding-endpoint",
+        region_name: str = "eu-west-1",
+        use_tei: bool = True,
+        max_batch_size: int = 8,
+        model_kwargs: Optional[Dict[str, Any]] = None,
+    ):
         self.endpoint_name = endpoint_name
         self.region_name = region_name
         self.use_tei = use_tei
         self.max_batch_size = max_batch_size
+        self.model_kwargs = model_kwargs or {}
 
-        content_handler = TEIContentHandler() if use_tei else LegacyContentHandler()
-
+        content_handler = TEIContentHandler()
         self.embeddings = SagemakerEndpointEmbeddings(
             endpoint_name=endpoint_name,
             region_name=region_name,
             content_handler=content_handler,
+            # Pass-through to handler via embed_* calls using .kwargs below
         )
 
     def get_embedding(self, text: str) -> List[float]:
-        return self.embeddings.embed_query(text)
+        return self.embed_query(text)
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
-        all_embeddings = []
+        all_embeddings: List[List[float]] = []
         for batch in chunked(texts, self.max_batch_size):
+            # SagemakerEndpointEmbeddings currently forwards only texts; TEIContentHandler
+            # already normalizes outputs. If you need to pass model_kwargs (e.g., {"truncate": True}),
+            # set self.model_kwargs in __init__ and the handler's transform_input will include them.
             all_embeddings.extend(self.embeddings.embed_documents(batch))
         return all_embeddings
 
@@ -67,230 +119,108 @@ class SageMakerEmbeddingProvider(EmbeddingProvider):
         return self.embeddings.embed_query(text)
 
 
+# =========================
+# Embedding service
+# =========================
 class EmbeddingService:
-    def __init__(self, use_remote: bool = True, milvus_config: Optional[Dict] = None, use_tei: bool = True, **kwargs):
-        self.use_remote = use_remote
+    def __init__(
+        self,
+        milvus_config: Optional[Dict] = None,
+        use_tei: bool = True,
+        vector_dim: int = BGE_DIM,
+        use_remote: bool = True,
+        **kwargs,
+    ):
 
-        self.provider = SageMakerEmbeddingProvider(use_tei=use_tei, **kwargs)
+        self.provider: EmbeddingProvider = SageMakerEmbeddingProvider(use_tei=use_tei, **kwargs)
 
+        # Milvus (optional)
         self.milvus = None
         if milvus_config:
-            from milvus_provider.mivlus_provider import MilvusManager
+            # Make sure this path points to your updated manager
+            from embeddings.milvus_provider.milvus_provider import MilvusManager
 
-            host = milvus_config.get('host', 'localhost')
-            port = milvus_config.get('port', '19530')
-            collection_name = milvus_config.get('collection_name', 'cssf_documents_final_final')
-            connection_args = milvus_config.get('connection_args', {"host": host, "port": int(port)})
+            host = milvus_config.get("host", "localhost")
+            port = milvus_config.get("port", "19530")
+            collection_name = milvus_config.get("collection_name", "embeddings")
+            connection_args = milvus_config.get("connection_args", {"host": host, "port": port})
 
             self.milvus = MilvusManager(
                 connection_args=connection_args,
                 collection_name=collection_name,
                 host=host,
-                port=port
+                port=port,
             )
-            self.milvus.create_collection(self.provider)
+            # bind collection & vector store using the current provider
+            self.milvus.create_collection_with_schema(
+                embedding_provider=self.provider,
+                vector_dim=vector_dim,
+                force_recreate=False,
+            )
 
+    # -------- basic embedding helpers --------
     def create_embedding(self, text: str) -> List[float]:
         return self.provider.get_embedding(text)
 
-    def add_text_to_store(self, text: str, metadata: Dict = None) -> Dict:
+    # -------- Milvus helpers --------
+    def add_text_to_store(self, text: str, metadata: Dict | None = None) -> Dict:
         if not self.milvus:
-            raise Exception("Milvus not configured")
+            raise RuntimeError("Milvus not configured")
+        ids = self.milvus.add_texts([text], [metadata or {}])
+        return {"text": text, "milvus_ids": ids, "saved_to_milvus": True, "count": 1}
 
-        metadata = metadata or {}
-        ids = self.milvus.add_texts([text], [metadata])
-
-        return {
-            "text": text,
-            "milvus_ids": ids,
-            "saved_to_milvus": True,
-            "count": 1
-        }
-
-    def add_texts_to_store(self, texts: List[str], metadatas: List[Dict] = None) -> Dict:
+    def add_texts_to_store(self, texts: List[str], metadatas: List[Dict] | None = None) -> Dict:
         if not self.milvus:
-            raise Exception("Milvus not configured")
-
+            raise RuntimeError("Milvus not configured")
         if not texts:
-            return {
-                "texts": [],
-                "milvus_ids": [],
-                "saved_to_milvus": False,
-                "count": 0
-            }
-
+            return {"texts": [], "milvus_ids": [], "saved_to_milvus": False, "count": 0}
+        metadatas = metadatas or [{}] * len(texts)
         ids = self.milvus.add_texts(texts, metadatas)
-
-        return {
-            "texts": texts,
-            "milvus_ids": ids,
-            "saved_to_milvus": True,
-            "count": len(texts)
-        }
+        return {"texts": texts, "milvus_ids": ids, "saved_to_milvus": True, "count": len(texts)}
 
     def search_similar_texts(self, query_text: str, top_k: int = 5, with_scores: bool = False) -> List[Dict]:
         if not self.milvus:
-            raise Exception("Milvus not configured")
+            raise RuntimeError("Milvus not configured")
+        return (
+            self.milvus.similarity_search_with_score(query_text, k=top_k)
+            if with_scores
+            else self.milvus.similarity_search(query_text, k=top_k)
+        )
 
-        if with_scores:
-            return self.milvus.similarity_search_with_score(query_text, top_k)
-        else:
-            return self.milvus.similarity_search(query_text, top_k)
-
-    def search_by_metadata(self, **kwargs) -> List[Dict]:
-        """
-        Search documents by metadata fields.
-
-        Supported search parameters:
-        - document_type: exact match
-        - lang: exact match
-        - super_category: exact match
-        - entity: partial match in entities_text
-        - keyword: partial match in keywords_text
-        - theme: partial match in themes_text
-        - title_contains: partial match in title
-        - doc_id: exact match
-        - limit: number of results (default 100)
-
-        Returns:
-            List[Dict]: List of matching documents with their metadata
-
-        Raises:
-            Exception: If Milvus is not configured
-        """
-        if not self.milvus:
-            raise Exception("Milvus not configured")
-
-        return self.milvus.search_by_metadata(**kwargs)
-
-    def direct_query(self, query_expr: str, output_fields: List[str] = ["*"], limit: int = 1000) -> List[Dict]:
-        """
-        Perform direct query on Milvus collection using query expression
-
-        Args:
-            query_expr: Milvus query expression (e.g., 'document_type == "CSSF circular"')
-            output_fields: Fields to return in results
-            limit: Maximum number of results
-
-        Returns:
-            List[Dict]: Formatted results with content and metadata
-        """
-        if not self.milvus:
-            raise Exception("Milvus not configured")
-
-        try:
-            from pymilvus import Collection
-            collection = Collection(self.milvus.collection_name)
-
-            results = collection.query(
-                expr=query_expr,
-                output_fields=output_fields,
-                limit=limit
-            )
-
-            if results:
-                formatted_results = []
-                for result in results:
-                    doc = {
-                        'content': result.get('text', ''),
-                        'text': result.get('text', ''),
-                        'metadata': {
-                            'doc_id': result.get('doc_id', ''),
-                            'title': result.get('title', ''),
-                            'document_type': result.get('document_type', ''),
-                            'document_number': result.get('document_number', ''),
-                            'lang': result.get('lang', ''),
-                            'super_category': result.get('super_category', ''),
-                            'subtitle': result.get('subtitle', ''),
-                            'url': result.get('url', ''),
-                            'publication_date': result.get('publication_date', ''),
-                            'update_date': result.get('update_date', ''),
-                            'content_hash': result.get('content_hash', ''),
-                            'entities_text': result.get('entities_text', ''),
-                            'keywords_text': result.get('keywords_text', ''),
-                            'themes_text': result.get('themes_text', ''),
-                        }
-                    }
-                    formatted_results.append(doc)
-                return formatted_results
-            else:
-                return []
-
-        except Exception as e:
-            raise Exception(f"Direct query failed: {str(e)}")
-
-    def find_circular_by_number(self, document_type: str, document_number: str) -> List[Dict]:
-        """
-        Find circular documents by type and number using direct query
-
-        Args:
-            document_type: Type of document (e.g., "CSSF circular")
-            document_number: Document number (e.g., "CSSF 16-635")
-
-        Returns:
-            List[Dict]: List of matching document chunks
-        """
-        query_expr = f'document_type == "{document_type}" and document_number == "{document_number}"'
-        return self.direct_query(query_expr, limit=10000)
-
-    def switch_provider(self, use_remote: bool, use_tei: bool = True, **kwargs):
-        self.use_remote = use_remote
+    def switch_provider(self, use_remote: bool, use_tei: bool = True, vector_dim: int = BGE_DIM, **kwargs):
+        # swap provider
         if use_remote:
             self.provider = SageMakerEmbeddingProvider(use_tei=use_tei, **kwargs)
         else:
             self.provider = LocalEmbeddingProvider(**kwargs)
 
+        # re-bind vector store to the same collection with the new embedding fn
         if self.milvus:
-            self.milvus.create_collection(self.provider)
+            self.milvus.create_collection_with_schema(
+                embedding_provider=self.provider,
+                vector_dim=vector_dim,
+                force_recreate=False,
+            )
 
-    def setup_milvus(self, host: str = "localhost", port: str = "19530",
-                     connection_args: Dict = None, collection_name: str = "embeddings"):
-        from milvus_provider.mivlus_provider import MilvusManager
+    def setup_milvus(
+        self,
+        host: str = "localhost",
+        port: str = "19530",
+        connection_args: Dict | None = None,
+        collection_name: str = "embeddings",
+        vector_dim: int = BGE_DIM,
+    ):
+        from milvus_provider.milvus_provider import MilvusManager
 
         connection_args = connection_args or {"host": host, "port": port}
-
         self.milvus = MilvusManager(
             connection_args=connection_args,
             collection_name=collection_name,
             host=host,
-            port=port
+            port=port,
         )
-        self.milvus.create_collection(self.provider)
-
-
-# Example usage:
-if __name__ == "__main__":
-    # Initialize embedding service
-    embedding_service = EmbeddingService(
-        use_remote=True,
-        milvus_config={
-            'host': 'localhost',
-            'port': '19530',
-            'collection_name': 'cssf_documents_final_final'
-        },
-        use_tei=True,
-        endpoint_name='embedding-endpoint',
-        region_name='eu-west-1'
-    )
-
-    # Now you can use direct queries:
-
-    # Method 1: Generic direct query
-    results = embedding_service.direct_query(
-        query_expr='document_type == "CSSF circular" and document_number == "CSSF 16-635"',
-        limit=1000
-    )
-
-    # Method 2: Specific circular finder
-    results = embedding_service.find_circular_by_number(
-        document_type="CSSF circular",
-        document_number="CSSF 16-635"
-    )
-
-    # Method 3: Custom queries
-    results = embedding_service.direct_query(
-        query_expr='document_type == "CSSF circular" and lang == "en"',
-        limit=100
-    )
-
-    print(f"Found {len(results)} results")
+        self.milvus.create_collection_with_schema(
+            embedding_provider=self.provider,
+            vector_dim=vector_dim,
+            force_recreate=False,
+        )
