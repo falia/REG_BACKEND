@@ -111,9 +111,9 @@ Resources:
       Environment:
         Variables:
           SAGEMAKER_ENDPOINT_NAME: embedding-endpoint
-          MILVUS_HOST: 34.241.177.15
+          MILVUS_HOST: 54.217.166.223
           MILVUS_PORT: "19530"
-          MILVUS_COLLECTION: cssf_documents_final_final
+          MILVUS_COLLECTION: CG_DEMO
           BEDROCK_REGION: us-east-1
           IRELAND_REGION: eu-west-1
           VERSION_TIMESTAMP: "2025-06-17T15:30:00Z"

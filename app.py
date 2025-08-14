@@ -1124,9 +1124,9 @@ if __name__ == "__main__":
 
     # Set test environment variables
     os.environ['SAGEMAKER_ENDPOINT_NAME'] = 'embedding-endpoint'
-    os.environ['MILVUS_HOST'] = '34.241.177.15'
+    os.environ['MILVUS_HOST'] = '54.217.166.223'
     os.environ['MILVUS_PORT'] = '19530'
-    os.environ['MILVUS_COLLECTION'] = 'cssf_documents_final_final'
+    os.environ['MILVUS_COLLECTION'] = 'CG_DEMO'
     os.environ['BEDROCK_REGION'] = 'us-east-1'
     os.environ['IRELAND_REGION'] = 'eu-west-1'
     os.environ['JOB_STATUS_TABLE'] = 'test-job-status'
